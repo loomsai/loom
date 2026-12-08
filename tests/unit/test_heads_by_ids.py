@@ -78,7 +78,8 @@ class _Memory:
 
 
 def _ids(n: int) -> list[str]:
-    return [str(uuid.UUID(int=i + 1)) for i in range(n)]
+    """Ordered ids with hex letters in them, so an upper-case spelling differs."""
+    return [f"{i + 1:08x}-aaaa-4aaa-8aaa-aaaaaaaaaaaa" for i in range(n)]
 
 
 @pytest.fixture(autouse=True)
@@ -184,3 +185,30 @@ async def test_marking_ten_peers_conflicted_reads_heads_in_six_statements(
     ]
     assert written[0]["conflict_with"] == peers
     assert all(r["conflict_with"] == [new] for r in written[1:])
+
+
+async def test_an_id_given_in_two_spellings_is_written_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mid, missing = _ids(2)
+    ch = _Memory([_row(mid, "k", 1)])
+    written: list[dict[str, Any]] = []
+
+    async def insert(rows: list[dict[str, Any]], read: Any, **_: Any) -> int:
+        written.extend(rows)
+        return len(rows)
+
+    monkeypatch.setattr(lifecycle, "insert_versions_over_heads", insert)
+    given = [mid.upper(), mid]
+    assert (
+        await lifecycle.write_versions_by_ids("o", given, lambda row: {}, namespace="n", ch=ch) == 1
+    )
+    assert [r["memory_id"] for r in written] == [mid]
+    written.clear()
+    assert (
+        await lifecycle.write_versions_by_ids(
+            "o", [*given, missing], lambda row: {}, namespace="n", ch=ch, whole=True
+        )
+        == 0
+    )
+    assert written == []

@@ -96,7 +96,12 @@ async def write_versions_by_ids(
     ch = ch or _default_client()
     ids = list(dict.fromkeys(mid for mid in map(str, memory_ids) if mid))
     read = await heads_by_ids(org, namespace, ids, ch=ch, strong=strong)
-    found = [read.get(mid) for mid in ids]
+    # Each row once, however its id is spelled; an id not found is kept, for `whole`.
+    by_id: dict[str, MemoryRow | None] = {}
+    for mid in ids:
+        head = read.get(mid)
+        by_id.setdefault(str(head.memory_id) if head else mid, head)
+    found = list(by_id.values())
     rows: list[dict[str, Any]] = []
     sources: list[MemoryRow] = []
     for existing in found:
