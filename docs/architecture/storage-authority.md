@@ -467,31 +467,22 @@ month of `created_at` written, at the default, whatever the write rate; a flush'
 retirement of old vectors (`OLD_VECTORS`) and a refused flush sent again commit by
 commit add their own.
 
-Measured, so that per-process flushes stay: 16 `memory.set` a second, open loop, over 1,
-4 and 16 single-worker serving processes and one workers process, on small data with one
-ClickHouse node and one Postgres, each run in a fresh org on the stores the runs before
-it left (`bench/scale_load.py fleet`;
-[results](../benchmarks/results.md#memory-at-scale)). `loom.memory` took 1.83, 2.95 and
-1.33 new parts a second, 0.11, 0.19 and 0.18 per write served: the more processes the
-writes spread over, the fewer commits a flush carries, up to a part per write, and the
-single process sent about 1.8 flushes a second, under the pace's 4, since a flush waits
-for the one before it. A merge takes away the parts it merged from and makes one, so a
-table's parts grow at its new parts plus its merges less the parts merged from. That net
-change stayed between -0.05 and +0.05 parts a second on every table that took a part
-every ten seconds or more, in every run, the tables taking about a part per write
-included; on any one table no partition held more than 20 active parts
-(`parts_to_delay_insert` is 1,000), and the one-second samples saw at most 2 merges
-running at once. The host was shared (1-minute load after the runs 25, 60 and 73 on 32
-cores) and the 16-process run saturated it: 589 of its 1,920 writes failed, it served
-7.4 a second of 16, and its rates are over 180 s (the sends' 120 s and the slowest
-answers), so it bounds the trend rather than measures 16 processes at full rate. So the
-memory tables' parts grow with the process count up to the write rate, and at a part per
-write ClickHouse kept up; one leased publisher loop per cell would replace these flushes
-only if a table's net change grew above 0, and no run came near it. The tables taking
-about a part per write are the ones `memory.set` writes on its request path, as waited
-async inserts more than a window apart do
-([batched inserts](clickhouse.md#batched-inserts)): `audit_log`'s request rows,
-`agent_events`, and on one process `entity_edge_rows` and `entity_canonical_map`.
+Measured, so that per-process flushes stay. One leased publisher loop per cell would
+replace them only if merges fell behind the parts they make: a table's active parts
+piling up while processes write, and not merged back down after. At 8 `memory.set` a
+second over 1, 4 and 16 single-worker serving processes (one ClickHouse node, small
+data; [results](../benchmarks/results.md#memory-at-scale)), every write was published by
+its own process's flush before the run ended. The flushes carried 2.0, 1.2 and 1.0
+writes each, so `loom.memory` took 4.8, 6.4 and 7.9 new parts a second: more processes
+make more parts, up to one a write. Merges kept up on every table: no partition passed
+14 active parts while the writes ran (`parts_to_delay_insert` is 1,000), and 30 seconds
+after them no table held more than 22. That covers up to about 15 new parts a second per
+table on one node, the rate of the busiest table here; past it, and on a cluster, it is
+not measured. The tables that take about a part per write at any process count are not
+publication's: `memory.set`'s request-path audit rows, waited async inserts mostly
+further apart than their window ([batched inserts](clickhouse.md#batched-inserts)), the
+graph projection's committed `entity_edge_rows` and `entity_canonical_map` inserts, and
+`agent_events`, which its own flush sends.
 
 The search document is built, and its vector computed, by the writer before its commit,
 as on the ClickHouse authority; until its flush it is held in the writer's process, and

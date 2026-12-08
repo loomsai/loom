@@ -1380,29 +1380,32 @@ The refusals were the host's limits, all 503s: `PROJECTION_BEHIND`, `ADMISSION_C
 and `OVERLOADED`. A rate of 1,500 a second would only raise the writes not sent at the
 cap, and was not run.
 
-The same open loop at 16 writes a second over 1, 4 and 16 single-worker processes, plus
-one workers process, two minutes each in a fresh org on the stores the runs before left,
-with a 30-second settle after the writes, measured each `loom` table from
-`system.part_log` and `system.parts`, sampled once a second (ClickHouse 26.11, one node;
-Postgres authority; a shared host with 32 cores, 1-minute load after the runs 25, 60 and
-73). The 1- and 4-process runs served all 1,920 writes (p50 362 and 693 ms, p99 1.3 and
-3.3 s) over 120 and 121 s. The 16-process run saturated the host: 589 writes failed (503
-`BACKEND_UNAVAILABLE` and `POSTGRES_UNAVAILABLE`, client timeouts), it served 7.4 a
-second, and its window is 180 s, the sends' 120 s and the slowest answers. Every write
-served reached `loom.memory` by the end of the series. New parts a second and the net
-change of the table's parts a second (new parts plus merges less the parts merged from):
+The same open loop at 8 writes a second over 1, 4 and 16 single-worker processes, plus
+one workers process, two minutes each, each in a fresh org on the stores the runs before
+it left, with a 30-second settle after the writes (ClickHouse 26.11 on one node,
+Postgres authority; a shared host with 32 cores, 1-minute load after the runs 24, 34 and
+46). Parts come from `system.part_log`, the backlog from `system.parts` and
+`system.merges` sampled once a second. Every run served all 960 writes over 120 s (p50
+125, 532 and 440 ms, p99 0.5, 1.7 and 2.7 s), and all 960 were in `loom.memory` at the
+end of its settle. New parts a second, and active parts before the run and 30 seconds
+after it:
 
-| Processes | `memory`    | `memory_embeddings` | `audit_log`  | `agent_events` | `entity_edge_rows` | `entity_canonical_map` | Most active parts in a partition, any table |
-| --------- | ----------- | ------------------- | ------------ | -------------- | ------------------ | ---------------------- | ------------------------------------------- |
-| 1         | 1.83 / 0.05 | 1.75 / 0.03         | 14.66 / 0.05 | 6.93 / 0.03    | 15.70 / 0.05       | 15.70 / 0.05           | 20 (`entity_edge_rows`)                     |
-| 4         | 2.95 / 0.01 | 2.94 / 0.01         | 15.15 / 0.00 | 11.95 / 0.01   | 5.41 / 0.01        | 5.41 / 0.01            | 10                                          |
-| 16        | 1.33 / 0.00 | 1.32 / -0.01        | 7.42 / -0.01 | 5.91 / 0.02    | 1.53 / 0.00        | 1.53 / 0.02            | 10                                          |
+| Processes | `memory`     | `memory_embeddings` | `audit_log`   | `agent_events` | `entity_edge_rows` | `entity_canonical_map` | Most active parts in a partition, any table |
+| --------- | ------------ | ------------------- | ------------- | -------------- | ------------------ | ---------------------- | ------------------------------------------- |
+| 1         | 4.84 (6 → 4) | 4.83 (7 → 11)       | 12.39 (7 → 5) | 7.62 (3 → 6)   | 7.94 (3 → 4)       | 7.94 (13 → 15)         | 14 (`memory_embeddings`)                    |
+| 4         | 6.40 (4 → 6) | 6.37 (11 → 5)       | 14.11 (5 → 6) | 7.75 (6 → 3)   | 7.87 (4 → 4)       | 7.87 (15 → 17)         | 14 (`memory_embeddings`)                    |
+| 16        | 7.90 (6 → 5) | 7.88 (5 → 6)        | 15.44 (6 → 6) | 7.61 (3 → 4)   | 7.91 (4 → 6)       | 7.91 (17 → 22)         | 11 (`audit_log`)                            |
 
-The net change stayed between -0.05 and +0.05 on every table taking a part every ten
-seconds or more; the decision is in
-[publication](../architecture/storage-authority.md#publication). Runs at 8 and 64 writes
-a second were cut short by the host's other load (the 16-process run at 8 served 0.3 a
-second) and are not used.
+`loom.memory`'s inserts from the processes' flushes (`log_comment` `pg_batch.flush` in
+`system.query_log`) were 477, 775 and 954 over the three windows: 2.0, 1.2 and 1.0 writes
+a flush. No flush left a write to the delivery worker (the server logs hold no
+`left to the delivery worker` line); in the 1-process window the delivery worker also
+published, in 109 inserts, the writes an earlier, discarded run had left it. The
+decision is in [publication](../architecture/storage-authority.md#publication). A run is
+used only when every write it served was published by its own process's flush before its
+settle ended; earlier series on the same stack, at 8 to 64 writes a second under more of
+the host's other load (1-minute load up to 187), had flushes time out and leave writes to
+the delivery worker, and are not used.
 
 **Extrapolated, and the ceiling hit first.** Each figure grows linearly with what it
 reads:
@@ -1441,7 +1444,7 @@ $B --env .env.pg erase --base-url <server> --user <org>/<user> --org <org> --out
 $B --env .env.pg pg --dead-fraction 0.2 --out <run>-pg-dead.json   # then vacuum with dead rows
 $B --env .env.pg optimize --base-url <server> --shape single --out <run>-optimize.json
 $B --env .env.pg fleet --base-url <server>,<server> --rate 15 --seconds 40 --out <run>-fleet.json
-$B --env .env.pg fleet --base-url <server>,... --rate 16 --seconds 120 --settle 30 --org scale-fleet-<run> --out <run>-fleet.json
+$B --env .env.pg fleet --base-url <server>,... --rate 8 --seconds 120 --settle 30 --org scale-fleet-<run> --out <run>-fleet.json
 $B authority --to clickhouse                # then measure and erase without --env .env.pg
 ```
 

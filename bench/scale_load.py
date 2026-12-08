@@ -566,19 +566,6 @@ def parts(ch: Any) -> dict[str, Any]:
     return {r[0]: {"parts": r[1], "rows": r[2], "bytes": r[3], "uncompressed": r[4]} for r in rows}
 
 
-def new_parts_per_s(ch: Any, since: float, until: float) -> dict[str, float]:
-    rows = ch.query(
-        "SELECT table, count() FROM system.part_log WHERE database = 'loom' "
-        "AND event_type = 'NewPart' "
-        "AND table IN ('memory', 'memory_embeddings', 'memory_versions') "
-        "AND event_time_microseconds BETWEEN fromUnixTimestamp64Micro({a:Int64}) "
-        "AND fromUnixTimestamp64Micro({b:Int64}) GROUP BY table",
-        parameters={"a": int(since * 1e6), "b": int(until * 1e6)},
-    ).result_rows
-    span = max(1e-9, until - since)
-    return {r[0]: round(r[1] / span, 2) for r in rows}
-
-
 def flush_logs(ch: Any, attempts: int = 10, log: str = "") -> None:
     """`SYSTEM FLUSH LOGS`, waiting out a ClickHouse that is short of memory right after a
     load (code 241) for up to `attempts` tries, 5 s apart. `log` flushes that system log
@@ -793,7 +780,11 @@ def measure(args: argparse.Namespace) -> None:
         t1 = time.time()
         ops[op]["seconds"] = round(t1 - t0, 1)
         flush_logs(ch)
-        ops[op]["new_parts_per_s"] = new_parts_per_s(ch, t0, t1)
+        ops[op]["new_parts_per_s"] = {
+            t: r["new_parts_per_s"]
+            for t, r in part_rates(ch, t0, t1).items()
+            if t in ("memory", "memory_embeddings", "memory_versions")
+        }
         ops[op]["calls_sent"] = len(calls)
         writes = op in ("memory.set", "memory.bulk_set")
         ops[op]["clickhouse"] = op_reads(
@@ -850,15 +841,16 @@ def _partition_sample(ch: Any) -> dict[str, Any]:
 
 
 def part_rates(ch: Any, since: float, until: float) -> dict[str, dict[str, float]]:
-    """Each `loom` table's new parts a second between `since` and `until`, from
-    `system.part_log`, beside the merges a second that ended, the parts a second they
-    merged from, and the net change of its parts a second: a merge takes away the parts
-    it merged from and makes one, so a table whose net change stays above 0 grows a
-    backlog."""
+    """Each `loom` table's new parts a second between `since` and `until`, from the
+    `system.part_log` of the node the client reaches, beside the merges a second that
+    ended and the parts a second they merged from. Whether merges keep up shows in the
+    backlog (`backlog`), not in these: a merge takes away the parts it merged from and
+    makes one."""
     rows = ch.query(
         "SELECT table, countIf(event_type = 'NewPart'), countIf(event_type = 'MergeParts'), "
         "sumIf(length(merged_from), event_type = 'MergeParts') "
         "FROM system.part_log WHERE database = 'loom' "
+        "AND error = 0 "
         "AND event_time_microseconds BETWEEN fromUnixTimestamp64Micro({a:Int64}) "
         "AND fromUnixTimestamp64Micro({b:Int64}) GROUP BY table",
         parameters={"a": int(since * 1e6), "b": int(until * 1e6)},
@@ -869,7 +861,6 @@ def part_rates(ch: Any, since: float, until: float) -> dict[str, dict[str, float
             "new_parts_per_s": round(r[1] / span, 2),
             "merges_per_s": round(r[2] / span, 2),
             "parts_merged_per_s": round(r[3] / span, 2),
-            "net_parts_per_s": round((r[1] + r[2] - r[3]) / span, 2),
         }
         for r in rows
         if r[1]
@@ -880,8 +871,8 @@ def backlog(
     before: dict[str, Any], samples: list[dict[str, Any]], after: dict[str, Any]
 ) -> dict[str, dict[str, int]]:
     """Per table that had parts in any of them: active parts before the run and after it,
-    the most active parts one partition reached and the most merges that ran at once on
-    the table, from the samples."""
+    and the most active parts one partition reached and the most merges that ran at once
+    on the table in any of `before`, `samples` and `after`."""
     out: dict[str, dict[str, int]] = {}
     every = [before, *samples, after]
     for table in sorted({t for s in every for t in s["parts"]}):
@@ -941,7 +932,7 @@ def fleet(args: argparse.Namespace) -> None:
     """`memory.set` at `--rate` writes a second, open loop (write i is sent at
     start + i / rate whatever earlier writes are doing, up to `--max-in-flight` at once),
     spread round-robin over `--base-url`'s servers, for `--seconds`; then each `loom`
-    table's new parts, merges and net change of its parts a second from `system.part_log`
+    table's new parts, merges and parts merged from a second from `system.part_log`
     (`part_rates`), and its backlog (`backlog`: active parts before and `--settle` seconds
     after the writes, the most active parts any partition reached and the merges in
     flight on it, sampled every second), against the tables' `parts_to_delay_insert` and
@@ -952,6 +943,8 @@ def fleet(args: argparse.Namespace) -> None:
         raise SystemExit("--org starts with scale-: the harness keeps to its own orgs")
     env = _env(args.env)
     ch = ch_client(env)
+    if published(ch, args.org):
+        raise SystemExit(f"org {args.org} already has keys: give each run an org of its own")
     urls = [u.strip() for u in args.base_url.split(",") if u.strip()]
     rng = random.Random()
     samples: list[dict[str, Any]] = []
@@ -1008,11 +1001,7 @@ def fleet(args: argparse.Namespace) -> None:
     time.sleep(args.settle)
     stop.set()
     watcher.join()
-    try:
-        after = _partition_sample(ch)
-    except Exception as e:  # noqa: BLE001 — the run is measured; the last sample stands in
-        sample_errors.append(type(e).__name__)
-        after = samples[-1] if samples else before
+    after = _partition_sample(ch)
     # New parts a second come from system.part_log, flushed alone: after a busy run a flush
     # of every log can outlast ClickHouse's limit on another one. A ClickHouse that cannot
     # flush it still has the sampled parts and merges, so the run keeps those.
@@ -1041,8 +1030,8 @@ def fleet(args: argparse.Namespace) -> None:
         "part_rates": rates,
         "backlog": backlog(before, samples, after),
         "settle_s": args.settle,
-        # The org's keys in ClickHouse after the settle: below the writes served, the
-        # publication fell behind in the run, and its part rates miss those writes.
+        # The run's keys in ClickHouse after the settle (the org had none before it):
+        # below the writes served, publication fell behind in the run.
         "published": published(ch, args.org),
         "samples": len(samples),
         "samples_failed": len(sample_errors),
@@ -1276,7 +1265,7 @@ def main(argv: list[str] | None = None) -> int:
     f.add_argument("--seconds", type=float, default=60)
     f.add_argument("--namespaces", type=int, default=16)
     f.add_argument(
-        "--org", default="scale-fleet", help="the org written under, starting with scale-"
+        "--org", default="scale-fleet", help="a new org to write under, starting with scale-"
     )
     f.add_argument("--max-in-flight", type=int, default=512)
     f.add_argument("--timeout", type=float, default=60)

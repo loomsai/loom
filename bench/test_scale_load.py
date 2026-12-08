@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import math
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
 
+from bench import scale_load
 from bench.scale_load import (
     _error_code,
     _outcomes,
@@ -18,6 +20,7 @@ from bench.scale_load import (
     _summary,
     backlog,
     fleet,
+    flush_logs,
     op_reads,
     open_loop,
     part_rates,
@@ -173,26 +176,22 @@ def test_part_rates_are_per_second_over_the_window_and_skip_tables_with_no_new_p
     # (table, new parts, merges, parts merged away) over a 10 s window
     ch = _PartLog([["memory", 20, 4, 24], ["audit_log", 0, 1, 6]])
     got = part_rates(ch, 100.0, 110.0)
-    # 20 new parts, and 4 merges that took 24 away and made 4: no net change
     assert got == {
-        "memory": {
-            "new_parts_per_s": 2.0,
-            "merges_per_s": 0.4,
-            "parts_merged_per_s": 2.4,
-            "net_parts_per_s": 0.0,
-        }
+        "memory": {"new_parts_per_s": 2.0, "merges_per_s": 0.4, "parts_merged_per_s": 2.4}
     }
-    # merging away more parts than it makes still grows when the merges' own parts count
-    growing = part_rates(_PartLog([["audit_log", 20, 10, 25]]), 0.0, 10.0)
-    assert growing["audit_log"]["net_parts_per_s"] == 0.5
     # the window is sent in microseconds, the unit of event_time_microseconds
     assert ch.parameters == {"a": 100_000_000, "b": 110_000_000}
-    # new parts, merges and the parts each merge took, of loom's tables, in that order
+    # The fake cannot run the statement, so its columns are pinned: new parts, merges and
+    # the parts each merge took, in that order, of loom's tables, failed events left out.
     assert (
         "countIf(event_type = 'NewPart'), countIf(event_type = 'MergeParts'), "
         "sumIf(length(merged_from), event_type = 'MergeParts')" in ch.sql
     )
-    assert "database = 'loom'" in ch.sql
+    assert "database = 'loom'" in ch.sql and "error = 0" in ch.sql
+    assert (
+        "event_time_microseconds BETWEEN fromUnixTimestamp64Micro({a:Int64}) "
+        "AND fromUnixTimestamp64Micro({b:Int64})" in ch.sql
+    )
     # rounded to hundredths: 7 new parts over 3 s
     assert part_rates(_PartLog([["m", 7, 0, 0]]), 0.0, 3.0)["m"]["new_parts_per_s"] == 2.33
 
@@ -244,12 +243,28 @@ def test_published_counts_the_orgs_keys() -> None:
     ch = _PartLog([[1920]])
     assert published(ch, "scale-fleet-r1") == 1920
     assert ch.parameters == {"org": "scale-fleet-r1"}
+    # distinct keys of the one org: a key's later versions count once
+    assert "SELECT uniqExact(memory_key) FROM loom.memory WHERE org = {org:String}" in ch.sql
 
 
-def test_the_fleet_writes_only_under_the_harness_orgs() -> None:
-    # refused before any store is read: own_stores keeps to scale- orgs
+def test_flush_logs_flushes_the_named_log_alone() -> None:
+    sent: list[str] = []
+    ch = SimpleNamespace(command=sent.append)
+    flush_logs(ch, log="part_log")
+    flush_logs(ch)
+    assert sent == ["SYSTEM FLUSH LOGS part_log", "SYSTEM FLUSH LOGS"]
+
+
+def test_the_fleet_writes_only_under_a_new_harness_org(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An org outside `scale-` would make the harness's commands that rewrite stores
+    # refuse them later (`own_stores`); the name is refused before anything is sent.
     with pytest.raises(SystemExit, match="scale-"):
         fleet(argparse.Namespace(org="fleet-r1"))
+    # an org with keys already: `published` would count an earlier run's writes
+    monkeypatch.setattr(scale_load, "_env", lambda path: {})
+    monkeypatch.setattr(scale_load, "ch_client", lambda env: _PartLog([[3]]))
+    with pytest.raises(SystemExit, match="already has keys"):
+        fleet(argparse.Namespace(org="scale-fleet", env=".env"))
 
 
 class _Sampler:
