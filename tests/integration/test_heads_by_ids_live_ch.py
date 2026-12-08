@@ -20,7 +20,7 @@ from tests.integration._resources import unique_org
 pytestmark = pytest.mark.usefixtures("ch_target_required")
 
 _COLUMNS = ["org", "namespace", "agent", "user_id", "session_id", "memory_key", "memory_type"]
-_COLUMNS += ["value", "version", "memory_id", "tombstoned_at"]
+_COLUMNS += ["value", "version", "memory_id", "tombstoned_at", "expires_at"]
 
 
 @pytest.fixture
@@ -42,34 +42,35 @@ async def test_a_batch_answers_each_id_as_a_read_of_it_alone(
     if pg.enabled():
         pytest.skip("exercises the ClickHouse authority")
     org = unique_org("headsids")
-    revised, plain, deleted, replaced, other_session, elsewhere, taker = _ids(7)
+    revised, plain, deleted, replaced, other_session, elsewhere, taker, expired = _ids(8)
     gone = datetime(2026, 1, 2)
     rows = [
-        ("n", "-", "revised", revised, 1, None),
-        ("n", "-", "revised", revised, 2, None),
-        ("n", "-", "plain", plain, 1, None),
-        ("n", "-", "deleted", deleted, 1, None),
-        ("n", "-", "deleted", deleted, 2, gone),
-        ("n", "-", "taken", replaced, 1, None),
-        ("n", "-", "taken", taker, 2, None),
+        ("n", "-", "revised", revised, 1, None, None),
+        ("n", "-", "revised", revised, 2, None, None),
+        ("n", "-", "plain", plain, 1, None, None),
+        ("n", "-", "deleted", deleted, 1, None, None),
+        ("n", "-", "deleted", deleted, 2, gone, None),
+        ("n", "-", "taken", replaced, 1, None, None),
+        ("n", "-", "taken", taker, 2, None, None),
         # The same key in another session: a row of its own.
-        ("n", "s", "plain", other_session, 3, None),
-        ("other", "-", "elsewhere", elsewhere, 1, None),
+        ("n", "s", "plain", other_session, 3, None, None),
+        ("other", "-", "elsewhere", elsewhere, 1, None, None),
+        # Expired, and still read by id.
+        ("n", "-", "expired", expired, 1, None, gone),
     ]
     ch_client.insert(
         "loom.memory",
         [
-            [org, ns, "a", "-", session, key, "semantic", key, version, mid, tombstoned]
-            for ns, session, key, mid, version, tombstoned in rows
+            [org, ns, "a", "-", session, key, "semantic", key, version, mid, dead, ends]
+            for ns, session, key, mid, version, dead, ends in rows
         ],
         column_names=_COLUMNS,
-        settings={"optimize_on_insert": 0},  # keep every version, as separate writes do
+        # Every version kept apart until a merge, as separate writes are; a merge changes
+        # no head, so the answers below hold either way.
+        settings={"optimize_on_insert": 0},
     )
-    stored = ch_client.query(
-        "SELECT count() FROM loom.memory WHERE org = {org:String}", parameters={"org": org}
-    ).result_rows[0][0]
-    assert stored == len(rows)
-    asked = [revised, plain, deleted, replaced, other_session, elsewhere, taker, _ids(1)[0]]
+    asked = [revised, plain, deleted, replaced, other_session, elsewhere, taker, expired]
+    asked += _ids(1)
     batch = await reads.heads_by_ids(org, "n", asked, ch=ch, strong=strong)
     alone = {
         mid: row
@@ -93,6 +94,7 @@ async def test_a_batch_answers_each_id_as_a_read_of_it_alone(
             plain: ("-", "plain", 1),
             other_session: ("s", "plain", 3),
             taker: ("-", "taken", 2),
+            expired: ("-", "expired", 1),
         }
     )
 
@@ -107,8 +109,8 @@ async def test_an_id_under_two_keys_answers_its_newer_head(ch_client: Any, ch: A
     ch_client.insert(
         "loom.memory",
         [
-            [org, "n", "a", "-", "-", "old", "semantic", "old", 4, mid, None],
-            [org, "n", "a", "-", "s", "restored", "semantic", "restored", 2, mid, None],
+            [org, "n", "a", "-", "-", "old", "semantic", "old", 4, mid, None, None],
+            [org, "n", "a", "-", "s", "restored", "semantic", "restored", 2, mid, None, None],
         ],
         column_names=_COLUMNS,
     )

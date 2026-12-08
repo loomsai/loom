@@ -527,12 +527,12 @@ async def _clickhouse_heads_by_ids(
         }
     )
     rows = await memory_rows_by_identity_keys(keys, ch=ch, sequential=sequential)
-    # An id found under two keys (a restore) answers with its newer head.
-    wanted = set(ids)
+    # An id found under two keys (a restore) answers with its newer head. A key whose head
+    # is another id's row answers that id, which the caller did not ask for.
     heads: dict[str, MemoryRow] = {}
     for row in rows.values():
         mid = str(row.memory_id)
-        if mid in wanted and (mid not in heads or row.version > heads[mid].version):
+        if mid not in heads or row.version > heads[mid].version:
             heads[mid] = row
     return heads
 

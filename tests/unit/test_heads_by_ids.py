@@ -44,7 +44,7 @@ class _Memory:
     """loom.memory's versions. Answers the locating read and the read of heads by key
     under FINAL (the later insert wins a version tie, and tombstoned heads are dropped
     only when the statement asks); a point read by id finds nothing. Records every
-    statement."""
+    statement. The locating read is scoped to the org and namespace only when it says so."""
 
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
@@ -55,10 +55,12 @@ class _Memory:
         p = params or {}
         if "SELECT DISTINCT agent, user_id, session_id, memory_key" in sql:
             ids = set(p["ids"])
+            scoped = "org = {org:String} AND namespace = {ns:String}" in sql
             located = {
                 tuple(r[c] for c in _COLUMNS)
                 for r in self.rows
-                if r["memory_id"] in ids and (r["org"], r["namespace"]) == (p["org"], p["ns"])
+                if r["memory_id"] in ids
+                and (not scoped or (r["org"], r["namespace"]) == (p["org"], p["ns"]))
             }
             return [dict(zip(_COLUMNS, t, strict=True)) for t in sorted(located)]
         if "FROM loom.memory FINAL" in sql and "keys" in p:
@@ -120,6 +122,17 @@ async def test_an_id_under_two_keys_answers_its_newer_head(newer_first: bool) ->
     ch = _Memory(rows if newer_first else rows[::-1])
     heads = await reads.heads_by_ids("o", "n", [mid], ch=ch)
     assert (heads[mid].memory_key, heads[mid].version) == ("newer", 4)
+    assert not any("select_sequential_consistency" in sql for sql in ch.statements)
+
+
+async def test_strong_reads_without_sequential_consistency_when_read_your_writes_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "ch_read_your_writes", False)
+    (mid,) = _ids(1)
+    ch = _Memory([_row(mid, "k", 1)])
+    heads = await reads.heads_by_ids("o", "n", [mid], ch=ch, strong=True)
+    assert list(heads) == [mid] and len(ch.statements) == 2
     assert not any("select_sequential_consistency" in sql for sql in ch.statements)
 
 

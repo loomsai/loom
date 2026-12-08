@@ -228,7 +228,8 @@ async def test_heads_by_ids_reads_every_id_in_one_statement(
     sql, args = fake.only()
     assert args == ([uuid.UUID(x) for x in sorted([a, b])], "o", "n")
     assert "DISTINCT ON (memory_id)" in sql and "ORDER BY memory_id, version DESC" in sql
-    assert "tombstoned_at' IS NULL" in sql
+    assert "WHERE memory_id = ANY($1::uuid[]) AND org = $2 AND namespace = $3" in sql
+    assert "tombstoned_at' IS NULL" in sql and "expires_at" not in sql
 
 
 @pytest.mark.asyncio
