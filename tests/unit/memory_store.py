@@ -333,8 +333,8 @@ def wire_memory_store(monkeypatch: pytest.MonkeyPatch, store: MemoryStore) -> Re
 
 
 def heads_from(get_by_id: Any) -> Any:
-    """`heads_by_ids` answered by a per-id `get_by_id` fake, called as the write paths
-    called it before they read the ids in one batch."""
+    """`heads_by_ids` answered by a per-id `get_by_id` fake: each id read alone over the
+    whole namespace, the ones found keyed by the id given."""
 
     async def heads_by_ids(
         org: str, namespace: str, memory_ids: Any, *, ch: Any = None, strong: bool = False
