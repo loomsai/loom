@@ -27,7 +27,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # encode: everything else is a read.
 _NOT_READS = {
     "pg_memory": {
-        "encode_row", "decode_row", "encode_audit", "decode_audit", "protection",
+        "encode_row", "sparse_row", "decode_row", "encode_audit", "decode_audit", "protection",
         "heads_unchanged", "unchanged", "policy_scopes", "policy_part", "deleted_decision",
         "embedded", "newer_copy", "commit_versions", "complete", "complete_each", "hand_over",
         "claim_due", "defer_audits", "release", "renew", "sweep_settled", "claim_outbox",

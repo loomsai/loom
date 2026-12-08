@@ -847,6 +847,13 @@ async def redact_version(
         cache_rows += await memory_repo.delete_llm_response_cache_by_key(org, key)
         cache_rows += await memory_repo.delete_code_answers_by_key(org, key)
         precedent_rows += await memory_repo.delete_ask_precedents_by_key(org, key)
+    # A `loom authority migrate` pre-copy holds the version too: the namespace leaves it,
+    # to be copied again, redacted, by the next pass. The profiles and the shared copies
+    # share the namespace. Last of the removals, as it alone needs the copy's Postgres.
+    from server.core import authority_copy
+
+    if (copy := await authority_copy.marker()) is not None:
+        await authority_copy.forget(copy, org, [target.namespace])
     # Receivers hear of each version scrubbed, the later copies on the key included,
     # and of the newest one of each profile key built from the memory.
     await webhooks.announce(

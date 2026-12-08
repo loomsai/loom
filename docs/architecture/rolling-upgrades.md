@@ -2425,6 +2425,17 @@ See the [participant lifecycle baseline](cells.md#participant-lifecycle-baseline
      `RunReliance.test.tsx` checks the ignored field, and the mixed-version gate does
      not check this rule.
 
+135. **The authority mover's tables** (`loom.authority_mover_scopes` and
+     `loom.authority_mover_copy`, Postgres migration `018_authority_mover.sql`, and
+     `loom.authority_copy`, migration `157_authority_copy.sql`): N-1's erasure saga and
+     redaction do not reach a `loom authority migrate` pre-copy, and N-1's `loom cell`
+     scan refuses a Postgres holding a table its classification lacks. So `--precopy`
+     refuses while a live process of any deployment sharing the database reports a
+     schema version below 157, and `loom cell` and every other CLI command run from N
+     until the move ends ([authority migration](authority-migration.md)). N-1 reads
+     neither table. `tests/unit/test_authority_copy.py` checks the erasure step and
+     `tests/unit/test_authority_mover.py` the refusal; the mixed-version gate does not.
+
 ## What checks them
 
 `scripts/gates/mixed_version.py` (`make test-mixed-version`, the `mixed-version` CI job,
