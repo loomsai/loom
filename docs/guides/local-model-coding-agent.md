@@ -86,12 +86,7 @@ Open Cline's MCP server configuration and add this server entry:
   "mcpServers": {
     "loom": {
       "command": "npx",
-      "args": [
-        "-y",
-        "mcp-remote",
-        "http://localhost:7777/mcp?toolset=coding",
-        "--allow-http"
-      ]
+      "args": ["-y", "mcp-remote", "http://localhost:7777/mcp?toolset=coding", "--allow-http"]
     }
   }
 }
